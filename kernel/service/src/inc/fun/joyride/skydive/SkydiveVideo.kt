@@ -61,9 +61,216 @@ internal class PictureClock(
     }
 }
 
+internal data class ResizeSpec(val epoch: Long, val size: Pair<Int, Int>)
+
+/** Main publishes requests. Once capture starts, only the texture looper applies them.
+ * An older completion can update the applied format but never open a newer fence. */
+internal class ResizeFence(initial: Pair<Int, Int>) {
+    @Volatile private var requested = ResizeSpec(0, initial)
+    @Volatile var applied = requested
+        private set
+    val current: ResizeSpec? get() = applied.takeIf { it == requested }
+
+    fun request(size: Pair<Int, Int>): ResizeSpec =
+        ResizeSpec(requested.epoch + 1, size).also { requested = it }
+
+    fun apply(spec: ResizeSpec, changeFormat: () -> Unit) {
+        if (spec.size != applied.size) changeFormat()
+        // Even equal-size changes retire the previous observation.
+        applied = spec
+    }
+}
+
+internal data class AdmittedFrame(val generation: Long, val timestampNs: Long, val repeated: Boolean)
+
+/** Only repeat a known raw timestamp in its admitted input window and format.
+ * Runs on the texture looper. Producer timestamps identify changes, not windows. */
+internal class FrameKeepalive(
+    val intervalMs: Long = DEFAULT_INTERVAL_MS,
+    private val nowNs: () -> Long = System::nanoTime
+) {
+    companion object {
+        const val DEFAULT_INTERVAL_MS = 1_000L
+        const val BUSY_RETRY_MS = 250L
+    }
+
+    private data class Sample(val generation: Long, val format: ResizeSpec)
+    private var lastRawNs = Long.MIN_VALUE
+    private var lastDeliveryNs = Long.MIN_VALUE
+    private var eligible: Sample? = null
+    private var pendingForce: Sample? = null
+
+    // A posted force can still latch a newer buffer. Keep its identity until delivery.
+    fun invalidate() { eligible = null }
+
+    fun shouldArm(generation: Long, format: ResizeSpec?): Boolean =
+        eligible?.let { it.generation == generation && it.format == format } == true
+
+    fun requestForce(generation: Long, format: ResizeSpec?, textureInUse: Boolean): Boolean {
+        if (!shouldArm(generation, format)) {
+            invalidate()
+            return false
+        }
+        if (textureInUse || pendingForce != null) return false
+        pendingForce = eligible
+        return true
+    }
+
+    fun admit(rawTimestampNs: Long, width: Int, height: Int, generation: Long,
+              format: ResizeSpec?): AdmittedFrame? {
+        val force = pendingForce
+        pendingForce = null
+        val isNew = rawTimestampNs > lastRawNs
+        if (isNew) lastRawNs = rawTimestampNs
+
+        // Reject even an advanced raw stamp if the force crossed a boundary.
+        if (rawTimestampNs < lastRawNs || generation < 0 || format == null ||
+            width != format.size.first || height != format.size.second ||
+            (force != null && (force !== eligible || !shouldArm(generation, format)))) {
+            invalidate()
+            return null
+        }
+        if (isNew) {
+            eligible = Sample(generation, format)
+        } else if (force == null) {
+            // A real draw can win a race with forceFrame; ignore its trailing duplicate.
+            if (!shouldArm(generation, format)) invalidate()
+            return null
+        }
+        val now = nowNs()
+        lastDeliveryNs = maxOf(now, lastDeliveryNs + 1_000L)
+        return AdmittedFrame(generation, lastDeliveryNs, repeated = !isNew)
+    }
+}
+
+/** Tracks capture-time generation across WebRTC adaptation and hardware encoding.
+ *  Keyed by adapted microsecond timestamp to match native VideoFrame precision. */
+internal class CaptureEpochs(private val maxEntries: Int = 64) {
+    private val pending = LinkedHashMap<Long, Long>(maxEntries, 0.75f, false)
+    private val inFlight = LinkedHashMap<Long, Long>(maxEntries, 0.75f, false)
+    private var lastRegisteredUs = Long.MIN_VALUE
+
+    @Synchronized fun register(timestampUs: Long, generation: Long): Boolean {
+        if (generation < 0 || timestampUs <= lastRegisteredUs) return false
+        lastRegisteredUs = timestampUs
+        pending[timestampUs] = generation
+        while (pending.size > maxEntries) pending.remove(pending.keys.first())
+        return true
+    }
+
+    @Synchronized fun beginEncode(timestampUs: Long, currentGeneration: Long): Long? {
+        val epoch = pending.remove(timestampUs) ?: return null
+        val it = pending.entries.iterator()
+        while (it.hasNext() && it.next().key < timestampUs) it.remove()
+        if (epoch < 0 || epoch != currentGeneration) return null
+        inFlight[timestampUs] = epoch
+        while (inFlight.size > maxEntries) inFlight.remove(inFlight.keys.first())
+        return epoch
+    }
+
+    @Synchronized fun cancelEncode(timestampUs: Long) {
+        inFlight.remove(timestampUs)
+    }
+
+    @Synchronized fun completeEncode(timestampUs: Long): Long? = inFlight.remove(timestampUs)
+
+    @Synchronized fun clear() {
+        pending.clear()
+        inFlight.clear()
+    }
+}
+
+internal class EpochVideoProcessor(
+    private val epochs: CaptureEpochs,
+    private val currentCaptureGeneration: () -> Long
+) : VideoProcessor {
+    @Volatile private var sink: VideoSink? = null
+    override fun setSink(sink: VideoSink?) { this.sink = sink }
+    override fun onCapturerStarted(success: Boolean) {}
+    override fun onCapturerStopped() {}
+    override fun onFrameCaptured(frame: VideoFrame) {
+        val out = sink ?: return
+        val gen = currentCaptureGeneration()
+        if (gen < 0) return
+        if (!epochs.register(frame.timestampNs / 1_000L, gen)) return
+        out.onFrame(frame)
+    }
+}
+
+/** Wraps VideoSource.capturerObserver on the SurfaceTextureHelper looper to enforce
+ *  generation/resize fences on idle repeats and carry capture-time generation to encode. */
+internal class IdleCaptureGate(
+    private val helper: SurfaceTextureHelper,
+    private val sink: CapturerObserver,
+    epochs: CaptureEpochs,
+    private val generation: () -> Long,
+    private val isActive: () -> Boolean,
+    private val formats: ResizeFence,
+    intervalMs: Long = FrameKeepalive.DEFAULT_INTERVAL_MS,
+    private val busyRetryMs: Long = FrameKeepalive.BUSY_RETRY_MS,
+    nowNs: () -> Long = System::nanoTime
+) : CapturerObserver {
+    private val keepalive = FrameKeepalive(intervalMs, nowNs)
+    private val handler = helper.handler
+    private var admittedGeneration = -1L
+
+    val processor: VideoProcessor = EpochVideoProcessor(epochs) { admittedGeneration }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!isActive()) {
+                keepalive.invalidate()
+                return
+            }
+            val gen = generation()
+            val format = formats.current
+            val textureBusy = helper.isTextureInUse
+            if (keepalive.requestForce(gen, format, textureBusy)) {
+                helper.forceFrame()
+            } else if (textureBusy && keepalive.shouldArm(gen, format)) {
+                handler.postDelayed(this, busyRetryMs)
+            }
+        }
+    }
+
+    // Called on the helper thread, including for projection stop and resize.
+    fun invalidate() {
+        handler.removeCallbacks(tick)
+        keepalive.invalidate()
+    }
+
+    override fun onCapturerStarted(success: Boolean) = sink.onCapturerStarted(success)
+
+    override fun onCapturerStopped() {
+        invalidate()
+        sink.onCapturerStopped()
+    }
+
+    override fun onFrameCaptured(frame: VideoFrame) {
+        val gen = if (isActive()) generation() else -1L
+        val format = formats.current
+        val admitted = keepalive.admit(frame.timestampNs, frame.rotatedWidth, frame.rotatedHeight, gen, format)
+        if (admitted == null) {
+            if (!keepalive.shouldArm(gen, format)) handler.removeCallbacks(tick)
+            return
+        }
+        handler.removeCallbacks(tick)
+        if (isActive()) handler.postDelayed(tick, keepalive.intervalMs)
+        val wrapped = VideoFrame(frame.buffer, frame.rotation, admitted.timestampNs)
+        wrapped.retain()
+        admittedGeneration = admitted.generation
+        try {
+            sink.onFrameCaptured(wrapped)
+        } finally {
+            admittedGeneration = -1L
+            wrapped.release()
+        }
+    }
+}
+
 internal class SkydiveVideo(context: EglBase.Context,
     val generation: () -> Long, val frame: (Long, Long, Int, Int) -> Unit,
-    val failed: () -> Unit) : VideoEncoderFactory {
+    val failed: () -> Unit, private val epochs: CaptureEpochs) : VideoEncoderFactory {
     companion object {
         const val MAX_FPS = 30
 
@@ -94,11 +301,12 @@ internal class SkydiveVideo(context: EglBase.Context,
             // Reuse one allocation only after WebRTC releases its last reference.
             // Never block the codec if the previous frame is still in flight.
             private val spare = AtomicReference<ByteBuffer>()
-            private val inputs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
             override fun encode(frame: VideoFrame, info: VideoEncoder.EncodeInfo): VideoCodecStatus {
-                if (inputs.size > 64) inputs.clear()
-                inputs[frame.timestampNs / 1_000_000] = generation()
-                return encoder.encode(frame, info)
+                val key = frame.timestampNs / 1_000L
+                if (epochs.beginEncode(key, generation()) == null) return VideoCodecStatus.NO_OUTPUT
+                val status = encoder.encode(frame, info)
+                if (status != VideoCodecStatus.OK) epochs.cancelEncode(key)
+                return status
             }
             override fun initEncode(settings: VideoEncoder.Settings, callback: VideoEncoder.Callback) =
                 encoder.initEncode(settings) { image, info ->
@@ -114,7 +322,7 @@ internal class SkydiveVideo(context: EglBase.Context,
                                 .setCaptureTimeNs(image.captureTimeNs).setRotation(image.rotation)
                                 .setFrameType(image.frameType).setQp(image.qp).createEncodedImage()
                             try {
-                                val epoch = inputs.remove(image.captureTimeNs / 1_000_000)
+                                val epoch = epochs.completeEncode(image.captureTimeNs / 1_000L)
                                 if (epoch != null && epoch >= 0) frame(epoch, stamp, image.encodedWidth, image.encodedHeight)
                                 timed
                             } catch (failure: Throwable) {
