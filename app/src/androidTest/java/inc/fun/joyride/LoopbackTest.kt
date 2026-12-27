@@ -12,6 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.webrtc.*
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -55,7 +56,9 @@ class LoopbackTest {
         val egl = EglBase.create()
         val stamp = CompletableDeferred<Long>()
         val decoded = CompletableDeferred<Unit>()
-        val epoch = java.util.concurrent.atomic.AtomicLong(7)
+        val epoch = AtomicLong(7)
+        val epochs = CaptureEpochs()
+        val test = coroutineContext.job
         val sizes = Channel<Pair<Int, Int>>(Channel.CONFLATED)
         val pictures = Channel<Pair<Long,Long>>(Channel.CONFLATED)
         val rates = InstrumentationRegistry.getArguments().getString("motion")?.split(",")?.map { it.toInt() }.orEmpty()
@@ -63,7 +66,7 @@ class LoopbackTest {
         val ready = CompletableDeferred<Unit>()
         val sent = Channel<String>(8)
         val calls = SkydiveCalls(context, { sent.trySend(it) }, { ready.complete(Unit) },
-            { ready.completeExceptionally(IllegalStateException("Protocol closed")) }) { method, p, ack ->
+            { test.cancel(CancellationException("Protocol closed: $it")) }) { method, p, ack ->
             when (method) {
                 "type_text", "skydive_label" -> received.trySend(p.getString("text"))
                 "skydive_ink" -> received.trySend(if (p.optBoolean("clear")) "clear" else p.getJSONArray("xy").toString())
@@ -75,7 +78,7 @@ class LoopbackTest {
                 .put("width", w).put("height", h).put("input_window", window))
             pictures.trySend(window to time)
             stamp.complete(time)
-        }, { stamp.completeExceptionally(IllegalStateException("Encoder failed")) })
+        }, { test.cancel(CancellationException("Encoder failed")) }, epochs)
         assertTrue("No hardware encoder", encoder.supportedCodecs.isNotEmpty())
         val factory = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
             .setVideoDecoderFactory(HardwareVideoDecoderFactory(egl.eglBaseContext)).createPeerConnectionFactory()
@@ -96,6 +99,7 @@ class LoopbackTest {
         val b = factory.createPeerConnection(config, receiver)!!
         listOf(a,b).forEach { it.setAudioPlayout(false); it.setAudioRecording(false) }
         val source = factory.createVideoSource(true)
+        source.setVideoProcessor(EpochVideoProcessor(epochs, epoch::get))
         val track = factory.createVideoTrack("screen", source)
         a.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY))
@@ -192,6 +196,8 @@ class LoopbackTest {
             a.dispose()
             b.dispose()
             source.capturerObserver.onCapturerStopped()
+            source.setVideoProcessor(null)
+            epochs.clear()
             track.dispose()
             source.dispose()
             factory.dispose()
@@ -203,26 +209,28 @@ class LoopbackTest {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         val egl = EglBase.create()
         val epoch = AtomicLong(7)
-        val resizeEpoch = AtomicLong(0)
+        val test = coroutineContext.job
         val active = AtomicBoolean(true)
         val epochs = CaptureEpochs()
         val decodedCount = AtomicLong(0)
+        val encodedWindows = ConcurrentLinkedQueue<Long>()
         val pictures = Channel<Pair<Long, Long>>(Channel.UNLIMITED)
         val ready = CompletableDeferred<Unit>()
         val sent = Channel<String>(16)
         val labels = Channel<String>(8)
         val calls = SkydiveCalls(context, { sent.trySend(it) }, { ready.complete(Unit) },
-            { ready.completeExceptionally(IllegalStateException("Protocol closed")) }) { method, p, ack ->
+            { test.cancel(CancellationException("Protocol closed: $it")) }) { method, p, ack ->
             if (method == "type_text" || method == "skydive_label") labels.trySend(p.getString("text"))
             ack(true)
         }
         val encoder = SkydiveVideo(egl.eglBaseContext, epoch::get, { window, time, w, h ->
+            encodedWindows.add(window)
             if (window == epoch.get() && window >= 0) {
                 calls.post("frame", JSONObject().put("frame_id", time).put("input_video_capture_ntp_ms", time)
                     .put("width", w).put("height", h).put("input_window", window))
                 pictures.trySend(window to time)
             }
-        }, { ready.completeExceptionally(IllegalStateException("Encoder failed")) }, epochs)
+        }, { test.cancel(CancellationException("Encoder failed")) }, epochs)
         assertTrue("No hardware encoder", encoder.supportedCodecs.isNotEmpty())
         val factory = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
             .setVideoDecoderFactory(HardwareVideoDecoderFactory(egl.eglBaseContext)).createPeerConnectionFactory()
@@ -262,15 +270,20 @@ class LoopbackTest {
             epochs = epochs,
             generation = epoch::get,
             isActive = active::get,
-            resizeEpoch = resizeEpoch::get,
-            isResizing = { false },
-            expectedSize = { 540 to 1212 },
+            formats = ResizeFence(540 to 1212),
             intervalMs = 400L
         )
         source.setVideoProcessor(gate.processor)
         fun drawOnce(color: Int) {
             val canvas = surface.lockHardwareCanvas()
             try { canvas.drawColor(color) } finally { surface.unlockCanvasAndPost(canvas) }
+        }
+        suspend fun nextPicture(window: Long): Long {
+            while (true) {
+                val (actual, stamp) = pictures.receive()
+                if (actual == window) return stamp
+                assertTrue("Unexpected window $actual", actual in 0L until window)
+            }
         }
         try {
             withTimeout(20_000L) {
@@ -291,33 +304,31 @@ class LoopbackTest {
 
                 // Draw one static frame; never redraw while testing voice-stop recovery.
                 drawOnce(Color.BLUE)
-                val (w1, t1) = pictures.receive()
-                assertEquals(7L, w1)
+                val t1 = nextPicture(7)
                 while (decodedCount.get() < 1) delay(25)
 
-                // Voice turn 1: command on t1 succeeds, then computer.stop clears pictures.
-                server.text("""{"type":"computer.commands","batch_seq":0,"updates":[{"op":"ready","command_id":"c1","input_video_capture_ntp_ms":$t1,"command":{"type":"computer.text","text":"first"}}]}""")
+                // A label proves t1 is usable without consuming it. Only stop retires it.
+                server.text("""{"type":"computer.label.updated","label":"first","input_video_capture_ntp_ms":$t1}""")
                 assertEquals("first", labels.receive())
-                client.text(sent.receive())
-                assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
 
-                server.text("""{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"s1","command":{"type":"computer.stop"}}]}""")
+                server.text("""{"type":"computer.commands","batch_seq":0,"updates":[{"op":"ready","command_id":"s1","command":{"type":"computer.stop"}}]}""")
                 client.text(sent.receive())
                 assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
+                val decodedAtStop = decodedCount.get()
 
                 // Stale timestamp t1 is rejected after voice stop.
-                server.text("""{"type":"computer.commands","batch_seq":2,"updates":[{"op":"ready","command_id":"stale","input_video_capture_ntp_ms":$t1,"command":{"type":"computer.text","text":"stale"}}]}""")
+                server.text("""{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"stale","input_video_capture_ntp_ms":$t1,"command":{"type":"computer.text","text":"stale"}}]}""")
                 client.text(sent.receive())
                 val staleResult = JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0)
                 assertEquals("skipped", staleResult.getString("status"))
                 assertEquals("stale_context", staleResult.getString("code"))
 
-                // Drain any pre-stop frames so t2 is guaranteed to be a post-stop keepalive frame.
+                // Require both a later encoder output and receiver progress without redrawing.
                 while (pictures.tryReceive().isSuccess) continue
-                val (w2, t2) = pictures.receive()
-                assertEquals(7L, w2)
+                val t2 = nextPicture(7)
                 assertTrue(t2 > t1)
-                server.text("""{"type":"computer.commands","batch_seq":3,"updates":[{"op":"ready","command_id":"c2","input_video_capture_ntp_ms":$t2,"command":{"type":"computer.text","text":"second"}}]}""")
+                while (decodedCount.get() <= decodedAtStop) delay(25)
+                server.text("""{"type":"computer.commands","batch_seq":2,"updates":[{"op":"ready","command_id":"c2","input_video_capture_ntp_ms":$t2,"command":{"type":"computer.text","text":"second"}}]}""")
                 assertEquals("second", labels.receive())
                 client.text(sent.receive())
                 assertEquals("succeeded", JSONObject(messages.receive()).getJSONArray("results").getJSONObject(0).getString("status"))
@@ -325,35 +336,31 @@ class LoopbackTest {
                 // Generation change 7 -> 8 without a new draw must NOT re-emit old pixels under generation 8.
                 epoch.set(8L)
                 calls.post("interrupt")
-                while (pictures.tryReceive().isSuccess) continue
                 delay(1_100L)
-                while (true) {
-                    val p = pictures.tryReceive().getOrNull() ?: break
-                    assertNotEquals("Old pixels must not be re-authorized under new generation", 8L, p.first)
-                }
+                assertFalse("Old pixels re-authorized at 8", encodedWindows.contains(8L))
 
-                // Transition through blocked (-1) -> 9 without drawing also produces no generation 9 picture.
+                // Arm a real draw and observe an idle repeat at 8 before blocking.
+                drawOnce(Color.RED)
+                val atEight = nextPicture(8)
+                assertTrue(nextPicture(8) > atEight)
                 epoch.set(-1L)
+                calls.post("interrupt")
                 delay(200L)
                 epoch.set(9L)
+                calls.post("interrupt")
                 delay(1_100L)
-                while (true) {
-                    val p = pictures.tryReceive().getOrNull() ?: break
-                    assertNotEquals("Blocked transition must not emit old pixels", 9L, p.first)
-                }
+                assertFalse("Blocked window encoded", encodedWindows.contains(-1L))
+                assertFalse("Old pixels re-authorized at 9", encodedWindows.contains(9L))
 
                 // A genuine new draw while at generation 9 resumes delivery cleanly.
                 drawOnce(Color.GREEN)
-                var recovered = pictures.receive()
-                while (recovered.first != 9L) recovered = pictures.receive()
-                assertEquals(9L, recovered.first)
+                assertTrue(nextPicture(9) > atEight)
             }
         } finally {
             active.set(false)
-            gate.stop()
             helper.stopListening()
+            ThreadUtils.invokeAtFrontUninterruptibly(helper.handler, Runnable { gate.onCapturerStopped() })
             source.setVideoProcessor(null)
-            gate.onCapturerStopped()
             surface.release()
             helper.dispose()
             calls.close()
