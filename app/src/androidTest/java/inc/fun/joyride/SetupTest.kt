@@ -257,6 +257,52 @@ class SetupTest {
         }
     }
 
+    private fun visibleList() = WindowInspector.getGlobalWindowViews().asSequence()
+        .flatMap { it.descendants() }.filterIsInstance<ListView>().single { it.isShown }
+
+    @Test fun sessionLimitPersistsBetweenLaunches() = withSetup(true, true, true) {
+        val saved = setup.all[SessionLimit.KEY] as? Int
+        try {
+            setup.edit().remove(SessionLimit.KEY).commit()
+            assertEquals(3_600_000L, SessionLimit(context).timeoutMs)
+            val choices = listOf(10, 30, 60)
+            var selected = 60
+            for (minutes in listOf(10, null, 30, 60)) {
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    scenario.onActivity { a ->
+                        a.controls().single { it.contentDescription == "More options" }.performClick()
+                    }
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                    scenario.onActivity {
+                        val menu = visibleList()
+                        val row = (0 until menu.count).single {
+                            (menu.getItemAtPosition(it) as MenuItem).title == "Session limit"
+                        }
+                        menu.performItemClick(menu.getChildAt(row), row, menu.getItemIdAtPosition(row))
+                    }
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                    scenario.onActivity {
+                        val picker = visibleList()
+                        assertEquals(choices.indexOf(selected), picker.checkedItemPosition)
+                        if (minutes == null) {
+                            assertTrue(picker.rootView.findViewById<Button>(android.R.id.button2).performClick())
+                        } else {
+                            val index = choices.indexOf(minutes)
+                            assertEquals("$minutes minutes", picker.getItemAtPosition(index).toString())
+                            picker.performItemClick(picker.getChildAt(index), index, picker.getItemIdAtPosition(index))
+                        }
+                    }
+                }
+                if (minutes != null) selected = minutes
+                assertEquals(selected * 60_000L, SessionLimit(context).timeoutMs)
+            }
+        } finally {
+            val editor = setup.edit().remove(SessionLimit.KEY)
+            if (saved != null) editor.putInt(SessionLimit.KEY, saved)
+            editor.commit()
+        }
+    }
+
     @Test fun bothShortcutsOpenTheSameMenuBelowMoreOptions() = withSetup(true, true, true) {
         for (longPress in listOf(false, true)) {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -267,10 +313,9 @@ class SetupTest {
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 scenario.onActivity { a ->
-                    val list = WindowInspector.getGlobalWindowViews().asSequence()
-                        .flatMap { it.descendants() }.filterIsInstance<ListView>().single { it.isShown }
+                    val list = visibleList()
                     val labels = (0 until list.count).map { (list.getItemAtPosition(it) as MenuItem).title }
-                    assertEquals(listOf("Add Widget to Home", "Add to Quick Settings", "Replay setup",
+                    assertEquals(listOf("Session limit", "Add Widget to Home", "Add to Quick Settings", "Replay setup",
                         "Switch account or workspace", "Sign out"), labels)
                     val anchor = a.controls().single { it.contentDescription == "More options" }
                     val buttonPosition = IntArray(2).also(anchor::getLocationOnScreen)
