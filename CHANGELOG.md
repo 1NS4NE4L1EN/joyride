@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Sessions now last up to 60 minutes by default. Choose **••• → Session limit** to set a shorter limit.
+
 ## 0.1.27
 
 - Install the same APK on 32-bit and 64-bit ARM phones running Android 13 or later.
