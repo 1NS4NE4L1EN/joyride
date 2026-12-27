@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.28
+
+- Fix a stall that could make follow-up voice commands wait until the screen changed.
 
 - Sessions now last up to 60 minutes by default. Choose **••• → Session limit** to set a shorter limit.
 
