@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.29
+
+- Start Joyride from Quick Settings to stay in the app you’re using. The widget also keeps your place. Starting inside Joyride still opens the home screen.
+
 ## 0.1.28
 
 - Fix a stall that could make follow-up voice commands wait until the screen changed.
