@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Joyride requires Android 13 or later. Check the [latest release](https://github.com/fundotinc/joyride/releases/latest) and [existing issues](https://github.com/fundotinc/joyride/issues) first.
+        Android 12 support is experimental. If you built Joyride from source, include the commit ID. Check the [latest release](https://github.com/fundotinc/joyride/releases/latest) and [existing issues](https://github.com/fundotinc/joyride/issues) first.
 
         If Google Play Protect blocked installation, please add your details to [#34](https://github.com/fundotinc/joyride/issues/34).
   - type: input

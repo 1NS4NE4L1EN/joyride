@@ -4,7 +4,7 @@ An experimental port of OpenAI's Skydive to Android. **[Install Here](https://gi
 
 Joyride requires access to OpenAI’s Skydive, which is currently available to **ChatGPT Pro** users in supported regions outside the EU, Switzerland and the UK. See the [OpenAI announcement](https://openai.com/index/meet-skydive/) for full eligibility criteria.
 
-The same APK works on 32-bit and 64-bit ARM phones running **Android 13 or later**.
+Joyride supports 32-bit and 64-bit ARM phones running **Android 13 or later**. Android 12 support is experimental in source builds. Typing requires an accessible text field, and some keyboard shortcuts are unavailable.
 
 [![Discord](https://img.shields.io/discord/1544483755685585028?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/qYBbGmwBhr)
 
@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/b813320c-8d24-4f45-96f4-c1636f3f0c61
 
 On Samsung Galaxy, go to **Accessibility → Installed apps → Joyride Controls** and turn on the top switch.
 
-To launch from Quick Settings, open the **•••** menu, choose **Add to Quick Settings**, and confirm. Tap the Joyride tile to start a session. Joy starts on the app you were using instead of the home screen. When it shows **Active**, tap it again to stop sharing.
+On Android 13 and later, choose **••• → Add to Quick Settings**. On Android 12, open Quick Settings, tap **Edit**, and add Joyride manually. Tap the tile to start in the current app. Tap it again to stop sharing.
 
 To add a home screen widget, open the **•••** menu and choose [**Add Widget to Home**](docs/widget.png). Tap Joy in the widget to start a session. The widget stays empty until the session ends and Joy returns.
 
@@ -43,6 +43,8 @@ Look for **Joyride Dev** and **Joyride Controls (Dev)** when testing alongside t
 node --test tests/*.test.mjs
 ./gradlew connectedDebugAndroidTest  # Set ANDROID_SERIAL first
 ```
+
+To test Android 12 editing on a fresh emulator, see [scripts/test-android12.sh](scripts/test-android12.sh).
 
 The [device benchmark](docs/benchmark.md) runs locally without a ChatGPT account.
 

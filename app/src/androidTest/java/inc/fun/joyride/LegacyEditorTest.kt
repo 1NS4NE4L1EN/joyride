@@ -4,6 +4,7 @@ import android.app.UiAutomation
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityManager
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -27,14 +28,33 @@ class LegacyEditorTest {
         val initial = shell("settings get secure $services").trim()
         check(initial == "null" || initial.isEmpty()) { "Use a fresh emulator" }
 
+        // On a fresh installation the package can be visible before Accessibility
+        // has registered its service. Wait for that service, not a fixed delay.
+        val manager = driver.targetContext.getSystemService(AccessibilityManager::class.java)!!
+        fun awaitReady(step: String, ready: () -> Boolean) {
+            val deadline = SystemClock.uptimeMillis() + 15_000
+            while (!ready()) {
+                if (SystemClock.uptimeMillis() >= deadline) fail("Timed out waiting for $step")
+                SystemClock.sleep(50)
+            }
+        }
+        awaitReady("the debug service to appear in Accessibility") {
+            manager.installedAccessibilityServiceList.any {
+                val service = it.resolveInfo.serviceInfo
+                service.packageName == packageName && service.name == SkydiveWindows::class.java.name
+            }
+        }
+
         fun expect(text: String, start: Int, end: Int = start) {
             val until = SystemClock.uptimeMillis() + 5000
             var actual = "waiting for Joyride Controls (Dev)"
             do {
                 var matches = false
                 driver.runOnMainSync {
+                    actual = "the fixture is not the active window"
                     val target = SkydiveWindows.instance?.target() ?: return@runOnMainSync
                     if (target.app != fixture) return@runOnMainSync
+                    actual = "the fixture has no focused editor"
                     val editor = target.editor ?: return@runOnMainSync
                     val value = if (editor.isShowingHintText) "" else editor.text?.toString().orEmpty()
                     actual = "length ${value.length}, selection ${editor.textSelectionStart}..${editor.textSelectionEnd}"
@@ -58,6 +78,11 @@ class LegacyEditorTest {
         try {
             // Instrumentation restarts the app. Bind only after that restart.
             shell("settings put secure $services $packageName/${SkydiveWindows::class.java.name}")
+            awaitReady("Joyride Controls (Dev) to connect") {
+                var connected = false
+                driver.runOnMainSync { connected = SkydiveWindows.instance != null }
+                connected
+            }
             val launch = shell("am start -W -n $component")
             assertTrue(launch, launch.contains("Status: ok"))
             expect("", 0)
@@ -87,6 +112,12 @@ class LegacyEditorTest {
             expect("a", 0)
             edit(key = "Z")
             expect("Za", 1)
+            edit(key = "ctrl+a")
+            expect("Za", 0, 2)
+            edit(key = "backspace", replace = true)
+            expect("", 0)
+            edit("again")
+            expect("again", 5)
         } finally {
             if (initial == "null") shell("settings delete secure $services")
             else shell("settings put secure $services ''")
