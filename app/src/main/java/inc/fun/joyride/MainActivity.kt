@@ -405,6 +405,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun chooseSessionLimit() {
+        val limit = SessionLimit(this)
+        val labels = limit.choices.map {
+            resources.getQuantityString(R.plurals.session_minutes, it, it)
+        }.toTypedArray()
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.session_limit)
+            .setSingleChoiceItems(labels, limit.choices.indexOf(limit.minutes)) { picker, index ->
+                limit.minutes = limit.choices[index]
+                picker.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     private fun options(anchor: View) {
         if (pendingStart || signing || popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
@@ -418,6 +433,10 @@ class MainActivity : ComponentActivity() {
             options.setOnDismissListener { popup = null }
             popup = options
             return options.show()
+        }
+        options.menu.add(R.string.session_limit).setOnMenuItemClickListener {
+            chooseSessionLimit()
+            true
         }
         options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
             addWidget()

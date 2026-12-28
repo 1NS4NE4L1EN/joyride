@@ -12,6 +12,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.R
+import inc.`fun`.joyride.SessionLimit
 import inc.`fun`.joyride.StartWidget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,8 +27,7 @@ class SkydiveForeground : android.app.Service() {
     private val main = Handler(Looper.getMainLooper())
     private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
         .use { it.readText() }) }
-    private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
+    val handshake get() = timing.getJSONObject("transport").getInt("skydiveHandshakeMs")
     private val deadline = Runnable { end("Connection timed out") }
     private val start = SystemClock.elapsedRealtime()
     private lateinit var ax: SkydiveWindows
@@ -95,7 +95,7 @@ class SkydiveForeground : android.app.Service() {
             peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
             main.postDelayed(deadline, handshake.toLong())
             main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
+                SessionLimit(this).timeoutMs)
         } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
         return START_NOT_STICKY
     }

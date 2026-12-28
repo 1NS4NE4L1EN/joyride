@@ -40,7 +40,7 @@ internal class Description : SdpObserver {
 }
 
 internal class SkydivePeer(private val owner: SkydiveForeground, private val task: String,
-    private val permission: Intent, private var size: Pair<Int, Int>) : AutoCloseable {
+    private val permission: Intent, size: Pair<Int, Int>) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "Skydive-WebRTC") }.asCoroutineDispatcher()
     private val scope = CoroutineScope(worker + SupervisorJob())
@@ -56,6 +56,9 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     private var mic: AudioTrack? = null
     private var texture: SurfaceTextureHelper? = null
     private var capture: ScreenCapturerAndroid? = null
+    private val epochs = CaptureEpochs()
+    private val formats = ResizeFence(size)
+    @Volatile private var gate: IdleCaptureGate? = null
     @Volatile private var channel: DataChannel? = null
     @Volatile private var exchange: SkydiveSignaling? = null
     @Volatile private var closed = false
@@ -111,19 +114,23 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         }
     }
 
+    private fun currentGeneration() =
+        if (live && !closed && formats.current != null) owner.generation else -1L
+
     fun start() {
         scope.launch {
             var stage = "WebRTC"
             try {
                 initialize(owner)
                 val context = EglBase.create().also { egl = it }.eglBaseContext
-                val encoder = SkydiveVideo(context, { owner.generation }, { epoch, stamp, w, h ->
+                val encoder = SkydiveVideo(context, ::currentGeneration, { epoch, stamp, w, h ->
                     if (live && !closed) main.post {
-                        if (!closed && owner.frame(epoch, stamp, w, h)) calls.post("frame", JSONObject()
+                        if (!live || closed || formats.current == null) return@post
+                        if (owner.frame(epoch, stamp, w, h)) calls.post("frame", JSONObject()
                             .put("input_window", epoch).put("frame_id", stamp).put("input_video_capture_ntp_ms", stamp)
                             .put("width", w).put("height", h))
                     }
-                }, { finish("Video encoding failed") })
+                }, { finish("Video encoding failed") }, epochs)
                 stage = "H.264"
                 check(encoder.supportedCodecs.isNotEmpty())
                 val builder = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
@@ -151,6 +158,7 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                 } else peer.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
                     RtpTransceiver.RtpTransceiverInit(SEND_ONLY))
                 val source = f.createVideoSource(true).also { video = it }
+                val size = formats.applied.size
                 source.adaptOutputFormat(size.first, size.second, SkydiveVideo.MAX_FPS)
                 track = f.createVideoTrack("screen", source)
                 val sender = peer.addTransceiver(track, RtpTransceiver.RtpTransceiverInit(SEND_ONLY)).sender
@@ -195,39 +203,67 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     // Serialize with activation and shutdown. Resize the existing projection
     // rather than consuming the single-use screen sharing grant again.
     fun resize(next: Pair<Int, Int>) {
+        if (closed) return
+        val spec = formats.request(next)
         scope.launch {
-            if (closed || next == size) return@launch
-            size = next
+            if (closed) return@launch
             try {
-                video?.adaptOutputFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
-                capture?.changeCaptureFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
-            } catch (_: Exception) { finish("Screen resize failed") }
+                val update = Runnable {
+                    gate?.invalidate()
+                    formats.apply(spec) {
+                        video?.adaptOutputFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
+                        capture?.changeCaptureFormat(next.first, next.second, SkydiveVideo.MAX_FPS)
+                    }
+                }
+                // Before activation there is no texture. Once live, publish completion
+                // on the helper itself, before its next frame can run.
+                val helper = texture
+                if (helper == null) update.run()
+                else ThreadUtils.invokeAtFrontUninterruptibly(helper.handler, update)
+            } catch (_: Exception) {
+                // A later queued resize must not resume sharing before main handles failure.
+                live = false
+                finish("Screen resize failed")
+            }
         }
     }
 
     private fun activate() {
         if (closed) return
+        // SkydiveCalls activates on main. Queue any resize before starting capture.
+        owner.observe()
         scope.launch {
             try {
                 if (closed) return@launch
                 val capturer = ScreenCapturerAndroid(permission, object : MediaProjection.Callback() {
-                    override fun onStop() = finish(null)
+                    override fun onStop() {
+                        live = false
+                        gate?.invalidate()
+                        finish(null)
+                    }
                     override fun onCapturedContentResize(width: Int, height: Int) {
                         main.post { if (!closed) owner.observe() }
                     }
                 })
                 val helper = SurfaceTextureHelper.create("Skydive-screen", egl!!.eglBaseContext)
                 texture = helper
-                val sink = video!!.capturerObserver
-                capturer.initialize(helper, owner, object : CapturerObserver by sink {
-                    override fun onFrameCaptured(frame: VideoFrame) {
-                        if (live && !closed && owner.generation >= 0) sink.onFrameCaptured(frame)
-                    }
-                })
+                val source = video!!
+                val captureGate = IdleCaptureGate(
+                    helper = helper,
+                    sink = source.capturerObserver,
+                    epochs = epochs,
+                    generation = { owner.generation },
+                    isActive = { live && !closed },
+                    formats = formats
+                )
+                gate = captureGate
+                source.setVideoProcessor(captureGate.processor)
+                capturer.initialize(helper, owner, captureGate)
                 capture = capturer
+                val size = formats.applied.size
                 live = true
                 capturer.startCapture(size.first, size.second, SkydiveVideo.MAX_FPS)
-                main.post { if (!closed) owner.connected(voice) }
+                main.post { if (live && !closed) owner.connected(voice) }
             } catch (_: Exception) { finish("Screen capture failed") }
         }
     }
@@ -241,7 +277,10 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
             mic?.setEnabled(false)
             pc?.setAudioRecording(false)
             runCatching { capture?.stopCapture() }
+            gate = null
             capture?.dispose()
+            video?.setVideoProcessor(null)
+            epochs.clear()
             channel?.unregisterObserver()
             channel?.dispose()
             channel = null
