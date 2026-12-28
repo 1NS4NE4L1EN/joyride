@@ -12,6 +12,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.R
+import inc.`fun`.joyride.SessionLimit
 import inc.`fun`.joyride.StartWidget
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,8 +27,7 @@ class SkydiveForeground : android.app.Service() {
     private val main = Handler(Looper.getMainLooper())
     private val timing by lazy { JSONObject(assets.open("skydive/timing.json").bufferedReader()
         .use { it.readText() }) }
-    private val transport get() = timing.getJSONObject("transport")
-    val handshake get() = transport.getInt("skydiveHandshakeMs")
+    val handshake get() = timing.getJSONObject("transport").getInt("skydiveHandshakeMs")
     private val deadline = Runnable { end("Connection timed out") }
     private val start = SystemClock.elapsedRealtime()
     private lateinit var ax: SkydiveWindows
@@ -35,6 +35,8 @@ class SkydiveForeground : android.app.Service() {
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
     private var peer: SkydivePeer? = null
+    private var microphone: SessionMicrophone? = null
+    internal val muted get() = microphone?.muted
     private var target: SkydiveWindows.Target? = null
     private var serial = 0L
     private var w = 0
@@ -67,6 +69,10 @@ class SkydiveForeground : android.app.Service() {
             .setContentIntent(stop).setOngoing(true).build()
         val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
+        microphone = if (task.isEmpty()) SessionMicrophone(
+            record = { enabled, applied -> peer?.setRecording(enabled, applied) },
+            status = { if (active === this) MainActivity.update(getString(it)) }
+        ) else null
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
         try {
@@ -79,7 +85,7 @@ class SkydiveForeground : android.app.Service() {
             peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
             main.postDelayed(deadline, handshake.toLong())
             main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
+                SessionLimit(this).timeoutMs)
         } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
         return START_NOT_STICKY
     }
@@ -88,9 +94,13 @@ class SkydiveForeground : android.app.Service() {
         if (active !== this) return
         main.removeCallbacks(deadline)
         controls?.connected(voice)
-        MainActivity.update(getString(if (voice) R.string.listening else R.string.working))
+        if (voice) microphone?.connect() else MainActivity.update(getString(R.string.working))
         observe()
         Log.i("Joyride", "Connected in ${SystemClock.elapsedRealtime()-start} ms")
+    }
+
+    internal fun setMicrophoneMuted(value: Boolean) {
+        if (active === this) microphone?.mute(value)
     }
 
     private fun captureSize() = SkydiveVideo.captureSize(screen.width(), screen.height())

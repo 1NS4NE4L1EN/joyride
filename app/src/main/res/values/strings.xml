@@ -9,6 +9,11 @@
     <string name="controls_hint">Tap %1$s.\nBlocked? Return to Joyride.</string>
     <string name="home_credit">An experiment by <a href="https://x.com/fundotinc">fun.inc</a>\nNot affiliated with OpenAI</string>
     <string name="more_options">More options</string>
+    <string name="session_limit">Session limit</string>
+    <plurals name="session_minutes">
+        <item quantity="one">%1$d minute</item>
+        <item quantity="other">%1$d minutes</item>
+    </plurals>
     <string name="replay_setup">Replay setup</string>
     <string name="sign_out">Sign out</string>
     <string name="widget_name">Start Joyride</string>
@@ -23,6 +28,10 @@
     <!-- The animation paints each dot independently. -->
     <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
     <string name="listening">Listening</string>
+    <string name="mute_microphone">Mute microphone</string>
+    <string name="unmute_microphone">Unmute microphone</string>
+    <string name="microphone_muted">Microphone muted</string>
+    <string name="connecting_muted">Connecting with microphone muted…</string>
     <string name="voice_greeting">"Let's ride!"</string>
     <string name="working">Working</string>
     <string name="access">During a session, Joyride reads the focused window, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to Joyride and tap Stop to end control.</string>
