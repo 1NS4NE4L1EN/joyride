@@ -370,7 +370,7 @@ class MainActivity : ComponentActivity() {
         val resumeStart = pendingStart
         pendingStart = false
         show(Page.HOME)
-        if (resumeStart) startVoice()
+        if (resumeStart) startVoice(quick = quickStart)
     }
 
     private fun addWidget() {
