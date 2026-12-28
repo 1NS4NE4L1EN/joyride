@@ -118,6 +118,13 @@ class LegacyEditorTest {
             expect("", 0)
             edit("again")
             expect("again", 5)
+            edit(key = "tab")
+            expect("", 0)
+            edit("next")
+            expect("next", 4)
+            // The following field is a password. Refuse to move focus into it.
+            edit(key = "tab", accepted = false)
+            expect("next", 4)
         } finally {
             if (initial == "null") shell("settings delete secure $services")
             else shell("settings put secure $services ''")
