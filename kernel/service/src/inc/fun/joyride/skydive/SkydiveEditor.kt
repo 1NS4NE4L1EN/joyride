@@ -1,5 +1,6 @@
 package inc.`fun`.joyride.skydive
 
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.KeyEvent
@@ -29,13 +30,19 @@ internal object SkydiveEditor {
         }
     }
 
+    fun canReplace(params: JSONObject, existing: String, start: Int, end: Int): Boolean {
+        if (!params.optBoolean("require_selection")) return true
+        if (params.optBoolean("after_delete")) return existing.isEmpty()
+        return existing.isNotEmpty() && start == 0 && end == existing.length
+    }
+
     fun apply(ax: SkydiveWindows, target: SkydiveWindows.Target, params: JSONObject, text: String?): Boolean {
         if (text != null && (text.isEmpty() || text.length > 8192)) return false
         // dispatch() just rechecked the window and binding against the picture.
         // A keyboard-only editor can accept text and explicit field navigation.
         // There is no node to verify a selection or infer the destination of a tap.
         if (target.input != null) {
-            if (params.optBoolean("require_selection")) return false
+            if (Build.VERSION.SDK_INT < 33 || params.optBoolean("require_selection")) return false
             val ime = ax.inputMethod ?: return false
             val connection = ime.currentInputConnection ?: return false
             if (text != null) connection.commitText(text, 1, null)
@@ -49,6 +56,7 @@ internal object SkydiveEditor {
         val node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         if (!node.refresh() || node.windowId != target.id || !node.isEnabled || !node.isFocused ||
             !node.isEditable || node.isPassword || sensitive(node.inputType)) return false
+        if (Build.VERSION.SDK_INT < 33) return LegacyEditor.apply(node, params, text)
         val ime = ax.inputMethod
         val info = ime?.currentInputEditorInfo
         if (info != null && (info.packageName != node.packageName?.toString() || sensitive(info.inputType))) return false
@@ -56,11 +64,7 @@ internal object SkydiveEditor {
         val existing = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
         val start = minOf(node.textSelectionStart, node.textSelectionEnd)
         val end = maxOf(node.textSelectionStart, node.textSelectionEnd)
-        if (params.optBoolean("require_selection")) {
-            if (params.optBoolean("after_delete")) {
-                if (existing.isNotEmpty()) return false
-            } else if (existing.isEmpty() || start != 0 || end != existing.length) return false
-        }
+        if (!canReplace(params, existing, start, end)) return false
         if (text != null) {
             if (connection != null) {
                 connection.commitText(text, 1, null)

@@ -37,10 +37,13 @@ class OverlayTest {
                 activity.addContentView(pointer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             }
             assertTrue(shown.await(3, TimeUnit.SECONDS))
+            // The pointer keeps animating. Waiting for ActivityScenario to go idle
+            // can outlast the greeting before we even sample its visibility.
+            val driver = InstrumentationRegistry.getInstrumentation()
             val frames = mutableListOf<Bitmap>()
             val positions = mutableSetOf<List<Float>>()
             repeat(8) {
-                scenario.onActivity {
+                driver.runOnMainSync {
                     val words = bubble.getChildAt(0) as TextView
                     val joy = pointer.getChildAt(1)
                     assertTrue(bubble.left > joy.x + joy.width && bubble.right <= pointer.width)
@@ -55,7 +58,7 @@ class OverlayTest {
             }
             assertEquals(1, positions.size)
             if (ValueAnimator.areAnimatorsEnabled()) assertTrue(frames.any { !it.sameAs(frames.first()) })
-            scenario.onActivity {
+            driver.runOnMainSync {
                 val words = bubble.getChildAt(0) as TextView
                 val prefix = words.layout.getPrimaryHorizontal("Connecting".length).toInt() - 1
                 val fixed = frames.map { Bitmap.createBitmap(it, 0, 0, prefix, it.height) }
@@ -70,9 +73,9 @@ class OverlayTest {
             }
             // The reading interval starts after the persistent connection message.
             Thread.sleep(2700)
-            scenario.onActivity { assertTrue(bubble.isShown) }
+            driver.runOnMainSync { assertTrue(bubble.isShown) }
             Thread.sleep(1000)
-            scenario.onActivity { assertFalse(bubble.isShown) }
+            driver.runOnMainSync { assertFalse(bubble.isShown) }
         }
     }
 
